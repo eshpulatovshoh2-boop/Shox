@@ -1,0 +1,130 @@
+import os
+import sqlite3
+from contextlib import contextmanager
+
+DB_PATH = os.environ.get("DB_PATH", "bot.db")
+
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init() -> None:
+    with db() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS videos (
+                number     TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                price      INTEGER NOT NULL DEFAULT 0,
+                file_id    TEXT NOT NULL,
+                kind       TEXT NOT NULL DEFAULT 'video',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS cards (
+                id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                info TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS payments (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                number     TEXT NOT NULL,
+                status     TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS access (
+                user_id INTEGER NOT NULL,
+                number  TEXT NOT NULL,
+                PRIMARY KEY (user_id, number)
+            );
+            """
+        )
+
+
+# ---- videolar ----
+def add_video(number: str, name: str, price: int, file_id: str, kind: str) -> None:
+    with db() as c:
+        c.execute(
+            "INSERT INTO videos (number, name, price, file_id, kind) VALUES (?, ?, ?, ?, ?)",
+            (number, name, price, file_id, kind),
+        )
+
+
+def get_video(number: str):
+    with db() as c:
+        return c.execute("SELECT * FROM videos WHERE number = ?", (number,)).fetchone()
+
+
+def list_videos():
+    with db() as c:
+        return c.execute(
+            "SELECT * FROM videos ORDER BY CAST(number AS INTEGER)"
+        ).fetchall()
+
+
+def delete_video(number: str) -> None:
+    with db() as c:
+        c.execute("DELETE FROM videos WHERE number = ?", (number,))
+        c.execute("DELETE FROM access WHERE number = ?", (number,))
+        c.execute("DELETE FROM payments WHERE number = ?", (number,))
+
+
+# ---- kartalar ----
+def add_card(info: str) -> int:
+    with db() as c:
+        cur = c.execute("INSERT INTO cards (info) VALUES (?)", (info,))
+        return cur.lastrowid
+
+
+def list_cards():
+    with db() as c:
+        return c.execute("SELECT * FROM cards ORDER BY id").fetchall()
+
+
+def delete_card(card_id: int) -> None:
+    with db() as c:
+        c.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+
+
+# ---- to'lovlar ----
+def create_payment(user_id: int, number: str) -> int:
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO payments (user_id, number) VALUES (?, ?)", (user_id, number)
+        )
+        return cur.lastrowid
+
+
+def get_payment(payment_id: int):
+    with db() as c:
+        return c.execute(
+            "SELECT * FROM payments WHERE id = ?", (payment_id,)
+        ).fetchone()
+
+
+def set_payment_status(payment_id: int, status: str) -> None:
+    with db() as c:
+        c.execute("UPDATE payments SET status = ? WHERE id = ?", (status, payment_id))
+
+
+def grant_access(user_id: int, number: str) -> None:
+    with db() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO access (user_id, number) VALUES (?, ?)",
+            (user_id, number),
+        )
+
+
+def has_access(user_id: int, number: str) -> bool:
+    with db() as c:
+        row = c.execute(
+            "SELECT 1 FROM access WHERE user_id = ? AND number = ?", (user_id, number)
+        ).fetchone()
+        return row is not None
