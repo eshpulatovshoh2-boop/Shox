@@ -1,116 +1,102 @@
 import os
-import sqlite3
-from contextlib import contextmanager
 
-DB_PATH = os.environ.get("DB_PATH", "bot.db")
+from pymongo import ASCENDING, MongoClient, ReturnDocument
+from pymongo.errors import ConfigurationError
+
 MAX_EPISODES = 1000
 
+_db = None
 
-@contextmanager
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+
+def init(client=None) -> None:
+    """MongoDB ga ulanadi. Manzil MONGODB_URI muhit o'zgaruvchisidan olinadi."""
+    global _db
+    if client is None:
+        uri = os.environ.get("MONGODB_URI")
+        if not uri:
+            raise RuntimeError("MONGODB_URI o'rnatilmagan. Railway Variables'ga qo'shing.")
+        client = MongoClient(uri, serverSelectionTimeoutMS=15000)
     try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
+        _db = client.get_default_database()
+    except ConfigurationError:
+        # URI ichida baza nomi yo'q bo'lsa
+        _db = client[os.environ.get("MONGODB_DB", "shox_video_bot")]
+
+    _db.command("ping")  # ulanishni tekshiradi
+    _db.episodes.create_index([("number", ASCENDING), ("seq", ASCENDING)])
+    _db.access.create_index([("user_id", ASCENDING), ("number", ASCENDING)], unique=True)
 
 
-def init() -> None:
-    with db() as c:
-        c.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS titles (
-                number     TEXT PRIMARY KEY,
-                name       TEXT NOT NULL,
-                price      INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS episodes (
-                id      INTEGER PRIMARY KEY AUTOINCREMENT,
-                number  TEXT NOT NULL,
-                file_id TEXT NOT NULL,
-                kind    TEXT NOT NULL DEFAULT 'video'
-            );
-            CREATE INDEX IF NOT EXISTS idx_episodes_number ON episodes(number);
-            CREATE TABLE IF NOT EXISTS cards (
-                id   INTEGER PRIMARY KEY AUTOINCREMENT,
-                info TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS payments (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id    INTEGER NOT NULL,
-                number     TEXT NOT NULL,
-                status     TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS access (
-                user_id INTEGER NOT NULL,
-                number  TEXT NOT NULL,
-                PRIMARY KEY (user_id, number)
-            );
-            """
-        )
+def _next_id(name: str) -> int:
+    doc = _db.counters.find_one_and_update(
+        {"_id": name},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return doc["seq"]
 
 
 # ---- raqamlar (video yoki serial) ----
-_TITLE_SQL = (
-    "SELECT t.*, (SELECT COUNT(*) FROM episodes e WHERE e.number = t.number) AS count "
-    "FROM titles t"
-)
+def _title_dict(doc, count: int) -> dict:
+    return {
+        "number": doc["_id"],
+        "name": doc["name"],
+        "price": doc["price"],
+        "count": count,
+    }
 
 
 def get_title(number: str):
-    with db() as c:
-        return c.execute(_TITLE_SQL + " WHERE t.number = ?", (number,)).fetchone()
+    doc = _db.titles.find_one({"_id": number})
+    if doc is None:
+        return None
+    return _title_dict(doc, _db.episodes.count_documents({"number": number}))
 
 
 def list_titles():
-    with db() as c:
-        return c.execute(_TITLE_SQL + " ORDER BY CAST(t.number AS INTEGER)").fetchall()
+    counts = {
+        row["_id"]: row["c"]
+        for row in _db.episodes.aggregate([{"$group": {"_id": "$number", "c": {"$sum": 1}}}])
+    }
+    docs = sorted(_db.titles.find(), key=lambda d: int(d["_id"]))
+    return [_title_dict(d, counts.get(d["_id"], 0)) for d in docs]
 
 
 def create_title(number: str, name: str, price: int) -> None:
-    with db() as c:
-        c.execute(
-            "INSERT INTO titles (number, name, price) VALUES (?, ?, ?)",
-            (number, name, price),
-        )
+    _db.titles.insert_one({"_id": number, "name": name, "price": price})
 
 
 def delete_title(number: str) -> None:
-    with db() as c:
-        c.execute("DELETE FROM episodes WHERE number = ?", (number,))
-        c.execute("DELETE FROM titles WHERE number = ?", (number,))
-        c.execute("DELETE FROM access WHERE number = ?", (number,))
-        c.execute("DELETE FROM payments WHERE number = ?", (number,))
+    _db.episodes.delete_many({"number": number})
+    _db.titles.delete_one({"_id": number})
+    _db.access.delete_many({"number": number})
+    _db.payments.delete_many({"number": number})
 
 
 # ---- qismlar ----
 def add_episode(number: str, file_id: str, kind: str):
     """Yangi qism qo'shadi va uning tartib raqamini qaytaradi.
     Limitga yetgan bo'lsa None qaytaradi."""
-    with db() as c:
-        count = c.execute(
-            "SELECT COUNT(*) FROM episodes WHERE number = ?", (number,)
-        ).fetchone()[0]
-        if count >= MAX_EPISODES:
-            return None
-        c.execute(
-            "INSERT INTO episodes (number, file_id, kind) VALUES (?, ?, ?)",
-            (number, file_id, kind),
-        )
-        return count + 1
+    count = _db.episodes.count_documents({"number": number})
+    if count >= MAX_EPISODES:
+        return None
+    _db.episodes.insert_one(
+        {"number": number, "seq": _next_id("episodes"), "file_id": file_id, "kind": kind}
+    )
+    return count + 1
 
 
 def get_episode(number: str, ep: int):
     """ep — 1 dan boshlanadigan tartib raqami."""
-    with db() as c:
-        return c.execute(
-            "SELECT * FROM episodes WHERE number = ? ORDER BY id LIMIT 1 OFFSET ?",
-            (number, ep - 1),
-        ).fetchone()
+    if ep < 1:
+        return None
+    cursor = (
+        _db.episodes.find({"number": number}).sort("seq", ASCENDING).skip(ep - 1).limit(1)
+    )
+    for doc in cursor:
+        return doc
+    return None
 
 
 def delete_episode(number: str, ep: int) -> bool:
@@ -119,8 +105,7 @@ def delete_episode(number: str, ep: int) -> bool:
     row = get_episode(number, ep)
     if row is None:
         return False
-    with db() as c:
-        c.execute("DELETE FROM episodes WHERE id = ?", (row["id"],))
+    _db.episodes.delete_one({"_id": row["_id"]})
     t = get_title(number)
     if t is not None and t["count"] == 0:
         delete_title(number)
@@ -129,53 +114,46 @@ def delete_episode(number: str, ep: int) -> bool:
 
 # ---- kartalar ----
 def add_card(info: str) -> int:
-    with db() as c:
-        cur = c.execute("INSERT INTO cards (info) VALUES (?)", (info,))
-        return cur.lastrowid
+    card_id = _next_id("cards")
+    _db.cards.insert_one({"_id": card_id, "info": info})
+    return card_id
 
 
 def list_cards():
-    with db() as c:
-        return c.execute("SELECT * FROM cards ORDER BY id").fetchall()
+    return [{"id": d["_id"], "info": d["info"]} for d in _db.cards.find().sort("_id", ASCENDING)]
 
 
 def delete_card(card_id: int) -> None:
-    with db() as c:
-        c.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+    _db.cards.delete_one({"_id": card_id})
 
 
 # ---- to'lovlar ----
 def create_payment(user_id: int, number: str) -> int:
-    with db() as c:
-        cur = c.execute(
-            "INSERT INTO payments (user_id, number) VALUES (?, ?)", (user_id, number)
-        )
-        return cur.lastrowid
+    pid = _next_id("payments")
+    _db.payments.insert_one(
+        {"_id": pid, "user_id": user_id, "number": number, "status": "pending"}
+    )
+    return pid
 
 
 def get_payment(payment_id: int):
-    with db() as c:
-        return c.execute(
-            "SELECT * FROM payments WHERE id = ?", (payment_id,)
-        ).fetchone()
+    d = _db.payments.find_one({"_id": payment_id})
+    if d is None:
+        return None
+    return {"id": d["_id"], "user_id": d["user_id"], "number": d["number"], "status": d["status"]}
 
 
 def set_payment_status(payment_id: int, status: str) -> None:
-    with db() as c:
-        c.execute("UPDATE payments SET status = ? WHERE id = ?", (status, payment_id))
+    _db.payments.update_one({"_id": payment_id}, {"$set": {"status": status}})
 
 
 def grant_access(user_id: int, number: str) -> None:
-    with db() as c:
-        c.execute(
-            "INSERT OR IGNORE INTO access (user_id, number) VALUES (?, ?)",
-            (user_id, number),
-        )
+    _db.access.update_one(
+        {"user_id": user_id, "number": number},
+        {"$setOnInsert": {"user_id": user_id, "number": number}},
+        upsert=True,
+    )
 
 
 def has_access(user_id: int, number: str) -> bool:
-    with db() as c:
-        row = c.execute(
-            "SELECT 1 FROM access WHERE user_id = ? AND number = ?", (user_id, number)
-        ).fetchone()
-        return row is not None
+    return _db.access.count_documents({"user_id": user_id, "number": number}, limit=1) > 0
