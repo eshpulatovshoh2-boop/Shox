@@ -22,6 +22,7 @@ import db
 logging.basicConfig(
     format="%(asctime)s %(levelname)s: %(message)s", level=logging.INFO
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)  # tokenni loglarda yashiradi
 log = logging.getLogger("video-bot")
 
 ADMIN_IDS = {
@@ -37,8 +38,8 @@ BTN_CARDS = "🗂 Kartalar"
 BTN_DELETE = "🗑 O'chirish"
 BTN_DONE = "✅ Tayyor"
 ADMIN_BUTTONS = {BTN_UPLOAD, BTN_ADD_CARD, BTN_CARDS, BTN_DELETE}
-ADMIN_STATES = {"up_number", "up_name", "up_price", "up_video", "card_add",
-                "del_number", "del_part"}
+ADMIN_STATES = {"up_number", "up_name", "up_price", "up_poster", "up_video",
+                "card_add", "del_number", "del_part"}
 
 PER_PAGE = 25  # bir sahifada nechta qism tugmasi
 
@@ -62,6 +63,12 @@ def menu(uid: int) -> ReplyKeyboardMarkup:
 
 UPLOAD_MENU = ReplyKeyboardMarkup([[BTN_DONE]], resize_keyboard=True)
 
+VIDEO_PROMPT = (
+    "Endi videolarni yuklang. Serial bo'lsa (10 tadan 1000 tagacha qism) "
+    "videolarni ketma-ket yuboring, har biri keyingi qism bo'ladi.\n"
+    "Tugagach ✅ Tayyor tugmasini bosing."
+)
+
 
 def can_watch(uid: int, t) -> bool:
     return t["price"] == 0 or is_admin(uid) or db.has_access(uid, t["number"])
@@ -82,11 +89,18 @@ def episodes_keyboard(number: str, count: int, page: int) -> InlineKeyboardMarku
     if row:
         rows.append(row)
     if pages > 1:
-        rows.append([
-            InlineKeyboardButton("◀", callback_data=f"pg:{number}:{page - 1}"),
-            InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"),
-            InlineKeyboardButton("▶", callback_data=f"pg:{number}:{page + 1}"),
-        ])
+        nav = []
+        if page > 0:
+            ps = (page - 1) * PER_PAGE + 1
+            nav.append(InlineKeyboardButton(
+                f"◀ {ps}–{page * PER_PAGE}", callback_data=f"pg:{number}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+        if page < pages - 1:
+            ns = (page + 1) * PER_PAGE + 1
+            ne = min((page + 2) * PER_PAGE, count)
+            nav.append(InlineKeyboardButton(
+                f"{ns}–{ne} ▶", callback_data=f"pg:{number}:{page + 1}"))
+        rows.append(nav)
     return InlineKeyboardMarkup(rows)
 
 
@@ -119,11 +133,15 @@ async def deliver(bot, chat_id: int, t, ep: int | None = None) -> None:
     if count == 1:
         await send_episode(bot, chat_id, t, 1)
         return
-    await bot.send_message(
-        chat_id,
-        f"🎬 {t['name']}\nJami {count} qism. Qismni tanlang:",
-        reply_markup=episodes_keyboard(t["number"], count, 0),
-    )
+    text = f"🎬 {t['name']}\nJami {count} qism. Qismni tanlang:"
+    kb = episodes_keyboard(t["number"], count, 0)
+    if t.get("poster"):
+        try:
+            await bot.send_photo(chat_id, t["poster"], caption=text, reply_markup=kb)
+            return
+        except Exception:
+            log.exception("Poster yuborilmadi")
+    await bot.send_message(chat_id, text, reply_markup=kb)
 
 
 async def show_list(message) -> None:
@@ -193,6 +211,14 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"Sizning Telegram ID: {update.effective_user.id}")
 
 
+async def skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_admin(update.effective_user.id) and context.user_data.get("state") == "up_poster":
+        context.user_data["state"] = "up_video"
+        await update.message.reply_text(VIDEO_PROMPT, reply_markup=UPLOAD_MENU)
+    else:
+        await update.message.reply_text("Hozir o'tkazib yuboradigan narsa yo'q.")
+
+
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
     await update.message.reply_text("Bekor qilindi.",
@@ -229,7 +255,8 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             ud["state"] = "up_video"
             await msg.reply_text(
                 f"'{t['name']}' ({t['count']} qism) mavjud. Yangi qismlar shu serialga qo'shiladi.\n"
-                f"Videolarni ketma-ket yuboring. Tugagach ✅ Tayyor tugmasini bosing.",
+                f"Videolarni ketma-ket yuboring. Tugagach ✅ Tayyor tugmasini bosing.\n"
+                f"Serial rasmini almashtirish uchun yangi rasm yuboring.",
                 reply_markup=UPLOAD_MENU,
             )
         else:
@@ -251,13 +278,15 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             await msg.reply_text("Narx faqat son bo'lsin (bepul uchun 0).")
             return
         ud["upload"]["price"] = int(digits)
-        ud["state"] = "up_video"
+        ud["state"] = "up_poster"
         await msg.reply_text(
-            "Endi videoni yuklang. Serial bo'lsa (10 tadan 1000 tagacha qism) "
-            "videolarni ketma-ket yuboring, har biri keyingi qism bo'ladi.\n"
-            "Tugagach ✅ Tayyor tugmasini bosing.",
-            reply_markup=UPLOAD_MENU,
+            "🖼 Endi serial rasmini (poster) yuboring. Tomoshabin raqamni yuborganda "
+            "shu rasm va uning tagida qismlar chiqadi.\n"
+            "Rasm kerak bo'lmasa /skip yozing."
         )
+
+    elif state == "up_poster":
+        await msg.reply_text("Rasm yuboring yoki /skip yozing.")
 
     elif state == "up_video":
         await msg.reply_text("Video yuboring yoki ✅ Tayyor tugmasini bosing.")
@@ -384,6 +413,26 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         video = msg.document
         kind = "document"
 
+    # --- admin rasm (poster) yuboryapti
+    if is_admin(uid) and state in ("up_poster", "up_video") and msg.photo:
+        poster_id = msg.photo[-1].file_id
+        up = context.user_data.get("upload", {})
+        if up.get("created"):
+            db.set_poster(up["number"], poster_id)
+        else:
+            up["poster"] = poster_id
+        if state == "up_poster":
+            context.user_data["state"] = "up_video"
+            await msg.reply_text("✅ Rasm saqlandi.\n\n" + VIDEO_PROMPT,
+                                 reply_markup=UPLOAD_MENU)
+        else:
+            await msg.reply_text("✅ Rasm yangilandi.")
+        return
+
+    if state == "up_poster" and is_admin(uid):
+        await msg.reply_text("Iltimos, rasm yuboring yoki /skip yozing.")
+        return
+
     # --- admin video yuklayapti
     if state == "up_video" and is_admin(uid):
         if video is None:
@@ -391,7 +440,7 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         up = context.user_data["upload"]
         if not up["created"]:
-            db.create_title(up["number"], up["name"], up["price"])
+            db.create_title(up["number"], up["name"], up["price"], up.get("poster"))
             up["created"] = True
         ep = db.add_episode(up["number"], video.file_id, kind)
         if ep is None:
@@ -478,7 +527,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await q.answer("Avval to'lov qiling.", show_alert=True)
             return
         await q.answer()
-        await send_episode(context.bot, q.message.chat_id, t, int(parts[2]))
+        ep = int(parts[2])
+        await send_episode(context.bot, q.message.chat_id, t, ep)
+        # bo'limning oxirgi qismi tanlansa, keyingi 25 talik bo'lim ochiladi
+        if ep % PER_PAGE == 0 and ep < t["count"]:
+            try:
+                await q.edit_message_reply_markup(
+                    reply_markup=episodes_keyboard(t["number"], t["count"], ep // PER_PAGE))
+            except Exception:
+                log.exception("Keyingi bo'limni ochib bo'lmadi")
         return
 
     # --- sahifa almashtirish
@@ -589,6 +646,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("id", my_id))
     app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("skip", skip))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(
