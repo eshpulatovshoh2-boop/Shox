@@ -43,6 +43,7 @@ def _title_dict(doc, count: int) -> dict:
         "number": doc["_id"],
         "name": doc["name"],
         "price": doc["price"],
+        "poster": doc.get("poster"),
         "count": count,
     }
 
@@ -63,8 +64,12 @@ def list_titles():
     return [_title_dict(d, counts.get(d["_id"], 0)) for d in docs]
 
 
-def create_title(number: str, name: str, price: int) -> None:
-    _db.titles.insert_one({"_id": number, "name": name, "price": price})
+def create_title(number: str, name: str, price: int, poster: str | None = None) -> None:
+    _db.titles.insert_one({"_id": number, "name": name, "price": price, "poster": poster})
+
+
+def set_poster(number: str, file_id: str) -> None:
+    _db.titles.update_one({"_id": number}, {"$set": {"poster": file_id}})
 
 
 def delete_title(number: str) -> None:
