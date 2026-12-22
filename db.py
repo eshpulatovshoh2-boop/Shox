@@ -1,4 +1,5 @@
 import os
+import time
 
 from pymongo import ASCENDING, MongoClient, ReturnDocument
 from pymongo.errors import ConfigurationError
@@ -24,7 +25,22 @@ def init(client=None) -> None:
 
     _db.command("ping")  # ulanishni tekshiradi
     _db.episodes.create_index([("number", ASCENDING), ("seq", ASCENDING)])
-    _db.access.create_index([("user_id", ASCENDING), ("number", ASCENDING)], unique=True)
+    _seed_plans()
+
+
+# Boshlang'ich tariflar: (kun, narx). Faqat bir marta qo'shiladi, keyin admin
+# 💰 Tariflar tugmasi orqali o'zgartirishi yoki o'chirishi mumkin.
+DEFAULT_PLANS = ((30, 25000), (90, 45000), (365, 55000))
+
+
+def _seed_plans() -> None:
+    if _db.meta.find_one({"_id": "default_plans_v1"}):
+        return
+    existing = {d["days"] for d in _db.plans.find()}
+    for days, price in DEFAULT_PLANS:
+        if days not in existing:
+            add_plan(days, price)
+    _db.meta.insert_one({"_id": "default_plans_v1"})
 
 
 def _next_id(name: str) -> int:
@@ -37,12 +53,18 @@ def _next_id(name: str) -> int:
     return doc["seq"]
 
 
-# ---- raqamlar (video yoki serial) ----
+# ---- raqamlar (oddiy video yoki serial) ----
 def _title_dict(doc, count: int) -> dict:
+    # Eski yozuvlarda "paid" va "kind" bo'lmasligi mumkin: narxdan va qismlar sonidan aniqlaymiz
+    paid = doc.get("paid")
+    if paid is None:
+        paid = doc.get("price", 0) > 0
+    kind = doc.get("kind") or ("serial" if count > 1 else "video")
     return {
         "number": doc["_id"],
         "name": doc["name"],
-        "price": doc["price"],
+        "paid": bool(paid),
+        "kind": kind,
         "poster": doc.get("poster"),
         "count": count,
     }
@@ -64,8 +86,11 @@ def list_titles():
     return [_title_dict(d, counts.get(d["_id"], 0)) for d in docs]
 
 
-def create_title(number: str, name: str, price: int, poster: str | None = None) -> None:
-    _db.titles.insert_one({"_id": number, "name": name, "price": price, "poster": poster})
+def create_title(number: str, name: str, paid: bool, kind: str,
+                 poster: str | None = None) -> None:
+    _db.titles.insert_one(
+        {"_id": number, "name": name, "paid": paid, "kind": kind, "poster": poster}
+    )
 
 
 def set_poster(number: str, file_id: str) -> None:
@@ -75,8 +100,6 @@ def set_poster(number: str, file_id: str) -> None:
 def delete_title(number: str) -> None:
     _db.episodes.delete_many({"number": number})
     _db.titles.delete_one({"_id": number})
-    _db.access.delete_many({"number": number})
-    _db.payments.delete_many({"number": number})
 
 
 # ---- qismlar ----
@@ -132,12 +155,36 @@ def delete_card(card_id: int) -> None:
     _db.cards.delete_one({"_id": card_id})
 
 
+# ---- obuna tariflari ----
+def add_plan(days: int, price: int) -> int:
+    plan_id = _next_id("plans")
+    _db.plans.insert_one({"_id": plan_id, "days": days, "price": price})
+    return plan_id
+
+
+def list_plans():
+    docs = _db.plans.find().sort([("days", ASCENDING), ("_id", ASCENDING)])
+    return [{"id": d["_id"], "days": d["days"], "price": d["price"]} for d in docs]
+
+
+def get_plan(plan_id: int):
+    d = _db.plans.find_one({"_id": plan_id})
+    if d is None:
+        return None
+    return {"id": d["_id"], "days": d["days"], "price": d["price"]}
+
+
+def delete_plan(plan_id: int) -> None:
+    _db.plans.delete_one({"_id": plan_id})
+
+
 # ---- to'lovlar ----
-def create_payment(user_id: int, number: str) -> int:
+def create_payment(user_id: int, days: int, price: int, number: str) -> int:
     pid = _next_id("payments")
-    _db.payments.insert_one(
-        {"_id": pid, "user_id": user_id, "number": number, "status": "pending"}
-    )
+    _db.payments.insert_one({
+        "_id": pid, "user_id": user_id, "days": days, "price": price,
+        "number": number, "status": "pending",
+    })
     return pid
 
 
@@ -145,20 +192,31 @@ def get_payment(payment_id: int):
     d = _db.payments.find_one({"_id": payment_id})
     if d is None:
         return None
-    return {"id": d["_id"], "user_id": d["user_id"], "number": d["number"], "status": d["status"]}
+    return {
+        "id": d["_id"], "user_id": d["user_id"], "days": d.get("days", 0),
+        "price": d.get("price", 0), "number": d.get("number", "0"), "status": d["status"],
+    }
 
 
 def set_payment_status(payment_id: int, status: str) -> None:
     _db.payments.update_one({"_id": payment_id}, {"$set": {"status": status}})
 
 
-def grant_access(user_id: int, number: str) -> None:
-    _db.access.update_one(
-        {"user_id": user_id, "number": number},
-        {"$setOnInsert": {"user_id": user_id, "number": number}},
-        upsert=True,
-    )
+# ---- obunalar ----
+def get_expiry(user_id: int):
+    d = _db.subscriptions.find_one({"_id": user_id})
+    return d["expires_at"] if d else None
 
 
-def has_access(user_id: int, number: str) -> bool:
-    return _db.access.count_documents({"user_id": user_id, "number": number}, limit=1) > 0
+def has_subscription(user_id: int) -> bool:
+    exp = get_expiry(user_id)
+    return exp is not None and exp > time.time()
+
+
+def extend_subscription(user_id: int, days: int) -> int:
+    """Obunani uzaytiradi (faol bo'lsa, tugash sanasiga qo'shadi) va yangi tugash vaqtini qaytaradi."""
+    now = int(time.time())
+    base = max(now, get_expiry(user_id) or 0)
+    new_exp = base + days * 86400
+    _db.subscriptions.update_one({"_id": user_id}, {"$set": {"expires_at": new_exp}}, upsert=True)
+    return new_exp
