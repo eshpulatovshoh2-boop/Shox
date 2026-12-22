@@ -1,18 +1,27 @@
-# Shox — Videolar Telegram boti
+# Shox — Anime Telegram boti
 
-Raqam bo'yicha video yoki serial (10 dan 1000 tagacha qism) ko'rsatadigan bot.
-Foydalanuvchi bot'ga raqam yuboradi — shu raqamga yuklangan video chiqadi.
+Raqam bo'yicha video yoki serial ko'rsatadigan bot. Tomoshabin botga raqam yuboradi — shu raqamga
+yuklangan anime chiqadi. Obunali animelar pulli tarif (masalan 7 kun — 10 000 so'm) bilan ochiladi.
 
-## Funksiyalar
+## Admin tugmalari
 
-1. **Video yuklash** (admin) — raqam, nom, narx va serial rasmi (poster) so'raladi, keyin videolar yuklanadi.
-2. **Ro'yxat** — qaysi raqamda qanday video borligi (hamma uchun).
-3. **Pullik video** — foydalanuvchiga karta ko'rsatiladi, chek yuboradi, admin tasdiqlaydi.
-4. **Karta qo'shish** (admin) — to'lov kartalarini qo'shish va o'chirish.
-5. **O'chirish** (admin) — butun raqamni yoki serialdan bitta qismni.
-6. **Serial** — bitta raqamga 1000 tagacha video ketma-ket yuklanadi, tomoshabinga rasm va uning tagida qismlar tugmalari chiqadi. Qismlar 25 tadan bo'limlarga bo'linadi; 25-qism tanlansa, keyingi 25 talik bo'lim o'zi ochiladi.
+| Tugma | Vazifasi |
+|---|---|
+| 🎬 Video yuklash | Bitta video: raqam, nom, bepul/obuna, video |
+| 🎞 Serial yuklash | Serial: raqam, nom, bepul/obuna, rasm (poster), qismlar (1000 tagacha) |
+| ➕ Qism qo'shish | Mavjud serialga yangi qismlar (va rasmni almashtirish) |
+| 📋 Ro'yxat | Qaysi raqamda nima borligi |
+| 💰 Tariflar | Obuna tariflarini qo'shish/o'chirish (masalan `7 10000`) |
+| 💳 Karta qo'shish / 🗂 Kartalar | To'lov kartalari |
+| 🗑 O'chirish | Butun raqamni yoki serialdan bitta qismni |
 
-Foydalanuvchi: `101` — video/serial, `101 5` — serialning 5-qismi.
+## Tomoshabin uchun
+
+- Raqam yuboradi (`101`): video yoki serial rasmi va tagida qismlar (25 tadan bo'limlarda; 25-qism
+  tanlansa keyingi 25 talik bo'lim ochiladi). `101 5` — serialning 5-qismi.
+- Obunali anime ochilmasa tariflar chiqadi → tanlaydi → kartaga pul tashlaydi → chek yuboradi →
+  admin tasdiqlaydi → obuna shu kunlarga ochiladi. Faol obunaga qayta to'lansa, kunlar ustiga qo'shiladi.
+- 💎 Obuna tugmasi: obuna holati va tariflar.
 
 ## Muhit o'zgaruvchilari
 
@@ -20,7 +29,7 @@ Foydalanuvchi: `101` — video/serial, `101 5` — serialning 5-qismi.
 |---|---|
 | `BOT_TOKEN` | @BotFather bergan token |
 | `ADMIN_IDS` | Admin Telegram ID'lari, vergul bilan (ID ni botga `/id` yozib bilasiz) |
-| `MONGODB_URI` | MongoDB ulanish manzili (masalan Atlas'dan: `mongodb+srv://...`) |
+| `MONGODB_URI` | MongoDB ulanish manzili |
 | `MONGODB_DB` | Ixtiyoriy: baza nomi (URI ichida bo'lmasa; standart `shox_video_bot`) |
 
 ## Ishga tushirish
