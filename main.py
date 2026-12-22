@@ -17,6 +17,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -46,9 +47,10 @@ BTN_PLANS = "💰 Tariflar"
 BTN_ADD_CARD = "💳 Karta qo'shish"
 BTN_CARDS = "🗂 Kartalar"
 BTN_DELETE = "🗑 O'chirish"
+BTN_STATS = "📊 Statistika"
 BTN_DONE = "✅ Tayyor"
 ADMIN_BUTTONS = {BTN_VIDEO, BTN_SERIAL, BTN_ADD_EP, BTN_PLANS,
-                 BTN_ADD_CARD, BTN_CARDS, BTN_DELETE}
+                 BTN_ADD_CARD, BTN_CARDS, BTN_DELETE, BTN_STATS}
 ADMIN_STATES = {"up_number", "up_name", "up_paid", "up_poster", "up_video",
                 "plan_add", "card_add", "del_number", "del_part"}
 
@@ -79,6 +81,7 @@ def menu(uid: int) -> ReplyKeyboardMarkup:
             [BTN_ADD_EP, BTN_LIST],
             [BTN_PLANS, BTN_CARDS],
             [BTN_ADD_CARD, BTN_DELETE],
+            [BTN_STATS],
         ]
     else:
         rows = [[BTN_LIST, BTN_SUB]]
@@ -419,6 +422,39 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                  reply_markup=menu(uid))
 
 
+async def show_stats(msg) -> None:
+    s = db.get_stats()
+    await msg.reply_text(
+        "📊 Statistika\n\n"
+        f"👥 Botdan foydalanuvchilar: {s['total']}\n"
+        f"🆕 Oxirgi 24 soatda qo'shilgan: {s['new_today']}\n"
+        f"🟢 Oxirgi 24 soatda faol: {s['active_today']}\n"
+        f"📅 Oxirgi 7 kunda faol: {s['active_7']}\n"
+        f"🗓 Oxirgi 30 kunda faol: {s['active_30']}\n\n"
+        f"💎 Faol obunachilar: {s['subscribers']}\n"
+        f"🎬 Raqamlar (video va serial): {s['titles']}\n"
+        f"🎞 Jami video (qismlar): {s['episodes']}"
+    )
+
+
+_last_tracked: dict[int, float] = {}
+
+
+async def track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Har bir foydalanuvchini hisobga oladi (daqiqasiga ko'pi bilan bir marta yozadi)."""
+    user = update.effective_user
+    if user is None or user.is_bot:
+        return
+    now = time.time()
+    if now - _last_tracked.get(user.id, 0) < 60:
+        return
+    try:
+        db.track_user(user.id, user.full_name, user.username)
+        _last_tracked[user.id] = now
+    except Exception:
+        log.exception("Foydalanuvchini hisobga olib bo'lmadi")
+
+
 async def show_plans_admin(msg) -> None:
     plans = db.list_plans()
     if plans:
@@ -481,6 +517,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                         "❌ O'chirish", callback_data=f"card:del:{c['id']}")]]),
                 )
+        elif text == BTN_STATS:
+            await show_stats(msg)
         elif text == BTN_DELETE:
             context.user_data["state"] = "del_number"
             await msg.reply_text("O'chirmoqchi bo'lgan raqamni yuboring:")
@@ -837,6 +875,7 @@ def main() -> None:
 
     db.init()
     app = Application.builder().token(token).build()
+    app.add_handler(TypeHandler(Update, track), group=-1)  # foydalanuvchilarni hisoblash
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("id", my_id))
     app.add_handler(CommandHandler("cancel", cancel))
