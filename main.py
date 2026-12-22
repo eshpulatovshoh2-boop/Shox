@@ -1,6 +1,9 @@
 import logging
+import math
 import os
 import sys
+import time
+from datetime import datetime, timedelta, timezone
 
 from telegram import (
     InlineKeyboardButton,
@@ -25,23 +28,31 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)  # tokenni loglarda yashiradi
 log = logging.getLogger("video-bot")
 
+UZ = timezone(timedelta(hours=5))  # O'zbekiston vaqti
+
 ADMIN_IDS = {
     int(x)
     for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",")
     if x.isdigit()
 }
 
-BTN_UPLOAD = "➕ Video yuklash"
+# --- tugmalar
+BTN_VIDEO = "🎬 Video yuklash"
+BTN_SERIAL = "🎞 Serial yuklash"
+BTN_ADD_EP = "➕ Qism qo'shish"
 BTN_LIST = "📋 Ro'yxat"
+BTN_SUB = "💎 Obuna"
+BTN_PLANS = "💰 Tariflar"
 BTN_ADD_CARD = "💳 Karta qo'shish"
 BTN_CARDS = "🗂 Kartalar"
 BTN_DELETE = "🗑 O'chirish"
 BTN_DONE = "✅ Tayyor"
-ADMIN_BUTTONS = {BTN_UPLOAD, BTN_ADD_CARD, BTN_CARDS, BTN_DELETE}
-ADMIN_STATES = {"up_number", "up_name", "up_price", "up_poster", "up_video",
-                "card_add", "del_number", "del_part"}
+ADMIN_BUTTONS = {BTN_VIDEO, BTN_SERIAL, BTN_ADD_EP, BTN_PLANS,
+                 BTN_ADD_CARD, BTN_CARDS, BTN_DELETE}
+ADMIN_STATES = {"up_number", "up_name", "up_paid", "up_poster", "up_video",
+                "plan_add", "card_add", "del_number", "del_part"}
 
-PER_PAGE = 25  # bir sahifada nechta qism tugmasi
+PER_PAGE = 25  # bir bo'limda nechta qism tugmasi
 
 
 # ------------------------------------------------------------------ yordamchilar
@@ -53,25 +64,39 @@ def money(n: int) -> str:
     return f"{n:,}".replace(",", " ") + " so'm"
 
 
+def period(days: int) -> str:
+    return {30: "1 oy", 90: "3 oy", 365: "1 yil"}.get(days, f"{days} kun")
+
+
+def fmt_dt(ts: int) -> str:
+    return datetime.fromtimestamp(ts, UZ).strftime("%d.%m.%Y %H:%M")
+
+
 def menu(uid: int) -> ReplyKeyboardMarkup:
     if is_admin(uid):
-        rows = [[BTN_UPLOAD, BTN_LIST], [BTN_ADD_CARD, BTN_CARDS], [BTN_DELETE]]
+        rows = [
+            [BTN_VIDEO, BTN_SERIAL],
+            [BTN_ADD_EP, BTN_LIST],
+            [BTN_PLANS, BTN_CARDS],
+            [BTN_ADD_CARD, BTN_DELETE],
+        ]
     else:
-        rows = [[BTN_LIST]]
+        rows = [[BTN_LIST, BTN_SUB]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
 UPLOAD_MENU = ReplyKeyboardMarkup([[BTN_DONE]], resize_keyboard=True)
 
-VIDEO_PROMPT = (
-    "Endi videolarni yuklang. Serial bo'lsa (10 tadan 1000 tagacha qism) "
-    "videolarni ketma-ket yuboring, har biri keyingi qism bo'ladi.\n"
+SERIAL_VIDEO_PROMPT = (
+    "Endi qismlarni yuklang. Videolarni ketma-ket yuboring (10 tadan 1000 tagacha), "
+    "har biri keyingi qism bo'ladi.\n"
     "Tugagach ✅ Tayyor tugmasini bosing."
 )
+VIDEO_PROMPT = "Endi videoni yuboring."
 
 
 def can_watch(uid: int, t) -> bool:
-    return t["price"] == 0 or is_admin(uid) or db.has_access(uid, t["number"])
+    return (not t["paid"]) or is_admin(uid) or db.has_subscription(uid)
 
 
 def episodes_keyboard(number: str, count: int, page: int) -> InlineKeyboardMarkup:
@@ -104,15 +129,24 @@ def episodes_keyboard(number: str, count: int, page: int) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(rows)
 
 
+def plans_keyboard(plans, number: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"{period(p['days'])} — {money(p['price'])}",
+            callback_data=f"plan:{p['id']}:{number}")]
+        for p in plans
+    ])
+
+
 async def send_episode(bot, chat_id: int, t, ep: int) -> None:
     e = db.get_episode(t["number"], ep)
     if e is None:
         await bot.send_message(chat_id, "Bunday qism topilmadi.")
         return
     caption = f"{t['number']} — {t['name']}"
-    if t["count"] > 1:
+    if t["kind"] == "serial":
         caption += f" — {ep}-qism"
-    protect = t["price"] > 0  # pullik videoni forward qilib bo'lmaydi
+    protect = t["paid"]  # obunali videoni forward qilib bo'lmaydi
     if e["kind"] == "document":
         await bot.send_document(chat_id, e["file_id"], caption=caption,
                                 protect_content=protect)
@@ -122,7 +156,11 @@ async def send_episode(bot, chat_id: int, t, ep: int) -> None:
 
 
 async def deliver(bot, chat_id: int, t, ep: int | None = None) -> None:
-    """Raqam bo'yicha videoni (yoki serial qismlari ro'yxatini) yuboradi."""
+    """Raqam bo'yicha videoni (yoki serialning rasmi va qismlar tugmalarini) yuboradi."""
+    if t["kind"] == "video":
+        await send_episode(bot, chat_id, t, 1)
+        return
+
     count = t["count"]
     if ep is not None:
         if not 1 <= ep <= count:
@@ -130,9 +168,7 @@ async def deliver(bot, chat_id: int, t, ep: int | None = None) -> None:
             return
         await send_episode(bot, chat_id, t, ep)
         return
-    if count == 1:
-        await send_episode(bot, chat_id, t, 1)
-        return
+
     text = f"🎬 {t['name']}\nJami {count} qism. Qismni tanlang:"
     kb = episodes_keyboard(t["number"], count, 0)
     if t.get("poster"):
@@ -151,34 +187,47 @@ async def show_list(message) -> None:
         return
     lines = []
     for t in titles:
-        kind = f"{t['count']} qism" if t["count"] > 1 else "1 video"
-        price = "🆓 Bepul" if t["price"] == 0 else f"💰 {money(t['price'])}"
-        lines.append(f"{t['number']} — {t['name']} — {kind} — {price}")
-    text = ("📋 Videolar ro'yxati:\n\n" + "\n".join(lines)
+        kind = f"🎞 {t['count']} qism" if t["kind"] == "serial" else "🎬 video"
+        access = "💎 Obuna" if t["paid"] else "🆓 Bepul"
+        lines.append(f"{t['number']} — {t['name']} — {kind} — {access}")
+    text = ("📋 Ro'yxat:\n\n" + "\n".join(lines)
             + "\n\nKo'rish uchun raqamini yuboring (masalan: 101).\n"
               "Serialning aniq qismi uchun: 101 5")
     for i in range(0, len(text), 4000):
         await message.reply_text(text[i:i + 4000])
 
 
-async def ask_payment(update: Update, context: ContextTypes.DEFAULT_TYPE, t) -> None:
-    cards = db.list_cards()
-    if not cards:
-        await update.message.reply_text(
-            "Bu video pullik, lekin to'lov kartasi hali qo'shilmagan. "
+async def ask_subscription(message, t) -> None:
+    plans = db.list_plans()
+    if not plans:
+        await message.reply_text(
+            "Bu anime obuna bilan ko'riladi, lekin tariflar hali qo'shilmagan. "
             "Admin bilan bog'laning."
         )
         return
-    card_lines = "\n".join(f"💳 {c['info']}" for c in cards)
-    context.user_data["state"] = "pay_wait"
-    context.user_data["pay_for"] = t["number"]
-    await update.message.reply_text(
-        f"💰 Bu video pullik.\n\n"
-        f"{t['number']} — {t['name']}\n"
-        f"Narxi: {money(t['price'])}\n\n"
-        f"Quyidagi kartaga pul tashlang:\n{card_lines}\n\n"
-        f"To'lovdan keyin chek (screenshot) rasmini shu yerga yuboring. "
-        f"Admin tasdiqlagach video ochiladi."
+    await message.reply_text(
+        f"💎 Bu anime obuna bilan ko'riladi.\n\n{t['number']} — {t['name']}\n\n"
+        f"Tarifni tanlang. Obuna davrida obunali barcha animelarni ko'rasiz:",
+        reply_markup=plans_keyboard(plans, t["number"]),
+    )
+
+
+async def show_subscription(message) -> None:
+    uid = message.from_user.id
+    exp = db.get_expiry(uid)
+    now = time.time()
+    if exp and exp > now:
+        left = math.ceil((exp - now) / 86400)
+        text = f"✅ Obunangiz faol: {fmt_dt(exp)} gacha ({left} kun qoldi)."
+    else:
+        text = "Hozir obunangiz yo'q."
+    plans = db.list_plans()
+    if not plans:
+        await message.reply_text(text + "\n\nTariflar hali qo'shilmagan.")
+        return
+    await message.reply_text(
+        text + "\n\nObuna olish yoki uzaytirish uchun tarifni tanlang:",
+        reply_markup=plans_keyboard(plans, "0"),
     )
 
 
@@ -190,7 +239,7 @@ async def open_number(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await update.message.reply_text("Bu raqamda video yo'q. 📋 Ro'yxat tugmasini bosing.")
         return
     if not can_watch(uid, t):
-        await ask_payment(update, context, t)
+        await ask_subscription(update.message, t)
         return
     await deliver(context.bot, update.effective_chat.id, t, ep)
 
@@ -199,11 +248,12 @@ async def open_number(update: Update, context: ContextTypes.DEFAULT_TYPE,
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
     uid = update.effective_user.id
-    text = ("🎬 Videolar botiga xush kelibsiz!\n\n"
-            "Video raqamini yuboring (masalan: 101) — video yoki serial chiqadi.\n"
-            "📋 Ro'yxat tugmasi barcha videolarni ko'rsatadi.")
+    text = ("🎬 Anime botiga xush kelibsiz!\n\n"
+            "Anime raqamini yuboring (masalan: 101) — video yoki serial chiqadi.\n"
+            "📋 Ro'yxat tugmasi barcha animelarni ko'rsatadi.\n"
+            "💎 Obuna tugmasi orqali obunali animelarni ochishingiz mumkin.")
     if is_admin(uid):
-        text += "\n\n🔧 Siz adminsiz: yuklash, o'chirish va karta qo'shish tugmalari ochiq."
+        text += "\n\n🔧 Siz adminsiz: yuklash, tariflar, kartalar va o'chirish tugmalari ochiq."
     await update.message.reply_text(text, reply_markup=menu(uid))
 
 
@@ -214,7 +264,7 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_admin(update.effective_user.id) and context.user_data.get("state") == "up_poster":
         context.user_data["state"] = "up_video"
-        await update.message.reply_text(VIDEO_PROMPT, reply_markup=UPLOAD_MENU)
+        await update.message.reply_text(SERIAL_VIDEO_PROMPT, reply_markup=UPLOAD_MENU)
     else:
         await update.message.reply_text("Hozir o'tkazib yuboradigan narsa yo'q.")
 
@@ -232,10 +282,24 @@ async def finish_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     t = db.get_title(up.get("number", ""))
     if t is None:
         text = "Hech qanday video yuklanmadi."
+    elif t["kind"] == "video":
+        text = f"✅ Video saqlandi!\n{t['number']} — {t['name']}"
     else:
         text = f"✅ Tayyor!\n{t['number']} — {t['name']}: jami {t['count']} qism."
     context.user_data.clear()
     await update.message.reply_text(text, reply_markup=menu(uid))
+
+
+async def start_upload(msg, context: ContextTypes.DEFAULT_TYPE, kind: str) -> None:
+    context.user_data["state"] = "up_number"
+    context.user_data["upload"] = {"kind": kind}
+    if kind == "video":
+        text = "Video uchun raqam yuboring (masalan: 101):"
+    elif kind == "serial":
+        text = "Serial uchun raqam yuboring (masalan: 201):"
+    else:
+        text = "Qism qo'shmoqchi bo'lgan serialning raqamini yuboring:"
+    await msg.reply_text(text)
 
 
 async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
@@ -250,46 +314,69 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             return
         number = str(int(text))
         t = db.get_title(number)
-        if t:
-            ud["upload"] = {"number": number, "created": True}
+        up = ud["upload"]
+        if up["kind"] == "append":
+            if t is None:
+                await msg.reply_text("Bunday serial yo'q. To'g'ri raqamni yuboring yoki /cancel.")
+                return
+            if t["kind"] != "serial":
+                await msg.reply_text(
+                    "Bu raqam serial emas, oddiy video. Qism faqat serialga qo'shiladi.")
+                return
+            up.update(number=number, created=True)
             ud["state"] = "up_video"
             await msg.reply_text(
-                f"'{t['name']}' ({t['count']} qism) mavjud. Yangi qismlar shu serialga qo'shiladi.\n"
-                f"Videolarni ketma-ket yuboring. Tugagach ✅ Tayyor tugmasini bosing.\n"
+                f"'{t['name']}' ({t['count']} qism). Yangi qismlarni ketma-ket yuboring.\n"
+                f"Tugagach ✅ Tayyor tugmasini bosing.\n"
                 f"Serial rasmini almashtirish uchun yangi rasm yuboring.",
                 reply_markup=UPLOAD_MENU,
             )
-        else:
-            ud["upload"] = {"number": number, "created": False}
-            ud["state"] = "up_name"
-            await msg.reply_text("Video yoki serial nomini yozing:")
+            return
+        if t is not None:
+            await msg.reply_text(
+                f"Bu raqam band: '{t['name']}'. Boshqa raqam yuboring.\n"
+                f"Serialga qism qo'shish uchun {BTN_ADD_EP} tugmasidan foydalaning.")
+            return
+        up.update(number=number, created=False)
+        ud["state"] = "up_name"
+        await msg.reply_text("Nomini yozing:")
 
     elif state == "up_name":
         if not text or len(text) > 200:
             await msg.reply_text("Nom 1 dan 200 belgigacha bo'lsin.")
             return
         ud["upload"]["name"] = text
-        ud["state"] = "up_price"
-        await msg.reply_text("Narxini so'mda yozing (bepul bo'lsa 0):")
-
-    elif state == "up_price":
-        digits = text.replace(" ", "")
-        if not digits.isdigit():
-            await msg.reply_text("Narx faqat son bo'lsin (bepul uchun 0).")
-            return
-        ud["upload"]["price"] = int(digits)
-        ud["state"] = "up_poster"
+        ud["state"] = "up_paid"
         await msg.reply_text(
-            "🖼 Endi serial rasmini (poster) yuboring. Tomoshabin raqamni yuborganda "
-            "shu rasm va uning tagida qismlar chiqadi.\n"
-            "Rasm kerak bo'lmasa /skip yozing."
+            "Bu anime qanday bo'lsin?",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🆓 Bepul", callback_data="paid:0"),
+                InlineKeyboardButton("💎 Obuna bilan", callback_data="paid:1"),
+            ]]),
         )
+
+    elif state == "up_paid":
+        await msg.reply_text("Yuqoridagi tugmalardan birini bosing: Bepul yoki Obuna bilan.")
 
     elif state == "up_poster":
         await msg.reply_text("Rasm yuboring yoki /skip yozing.")
 
     elif state == "up_video":
         await msg.reply_text("Video yuboring yoki ✅ Tayyor tugmasini bosing.")
+
+    elif state == "plan_add":
+        nums = text.replace(",", " ").split()
+        if len(nums) != 2 or not all(n.isdigit() for n in nums):
+            await msg.reply_text("Ikkita son yozing: kun va narx. Masalan: 7 10000")
+            return
+        days, price = int(nums[0]), int(nums[1])
+        if not 1 <= days <= 3650 or price < 1:
+            await msg.reply_text("Kun 1 dan 3650 gacha, narx 0 dan katta bo'lsin.")
+            return
+        db.add_plan(days, price)
+        ud.clear()
+        await msg.reply_text(f"✅ Tarif qo'shildi: {period(days)} — {money(price)}",
+                             reply_markup=menu(uid))
 
     elif state == "card_add":
         if len(text) < 8 or len(text) > 300:
@@ -309,14 +396,13 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             return
         n = t["number"]
         ud["state"] = None
-        await msg.reply_text(
-            f"{n} — {t['name']} ({t['count']} qism)\nNimani o'chiramiz?",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🗑 Butun raqamni", callback_data=f"del:all:{n}")],
-                [InlineKeyboardButton("🎞 Bitta qismni", callback_data=f"del:part:{n}")],
-                [InlineKeyboardButton("Bekor qilish", callback_data="del:no:0")],
-            ]),
-        )
+        rows = [[InlineKeyboardButton("🗑 Butun raqamni", callback_data=f"del:all:{n}")]]
+        if t["kind"] == "serial":
+            rows.append([InlineKeyboardButton("🎞 Bitta qismni", callback_data=f"del:part:{n}")])
+        rows.append([InlineKeyboardButton("Bekor qilish", callback_data="del:no:0")])
+        info = f"{t['count']} qism" if t["kind"] == "serial" else "video"
+        await msg.reply_text(f"{n} — {t['name']} ({info})\nNimani o'chiramiz?",
+                             reply_markup=InlineKeyboardMarkup(rows))
 
     elif state == "del_part":
         number = ud.get("del_number")
@@ -331,6 +417,19 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
         else:
             await msg.reply_text(f"✅ Qism o'chirildi. Endi {t['count']} qism bor.",
                                  reply_markup=menu(uid))
+
+
+async def show_plans_admin(msg) -> None:
+    plans = db.list_plans()
+    if plans:
+        lines = "\n".join(f"• {period(p['days'])} — {money(p['price'])}" for p in plans)
+        text = f"💰 Obuna tariflari:\n\n{lines}"
+    else:
+        text = "💰 Tariflar hali yo'q."
+    rows = [[InlineKeyboardButton(f"❌ {period(p['days'])} — {money(p['price'])}",
+                                  callback_data=f"pdel:{p['id']}")] for p in plans]
+    rows.append([InlineKeyboardButton("➕ Tarif qo'shish", callback_data="padd")])
+    await msg.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -348,18 +447,24 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_list(msg)
         return
 
+    if text == BTN_SUB:
+        context.user_data.clear()
+        await show_subscription(msg)
+        return
+
     if text in ADMIN_BUTTONS:
         if not is_admin(uid):
             await msg.reply_text("Bu bo'lim faqat admin uchun.")
             return
         context.user_data.clear()
-        if text == BTN_UPLOAD:
-            context.user_data["state"] = "up_number"
-            await msg.reply_text(
-                "Video uchun raqam yuboring (masalan: 101).\n"
-                "Mavjud raqamni yuborsangiz, shu serialga yangi qismlar qo'shiladi.",
-                reply_markup=menu(uid),
-            )
+        if text == BTN_VIDEO:
+            await start_upload(msg, context, "video")
+        elif text == BTN_SERIAL:
+            await start_upload(msg, context, "serial")
+        elif text == BTN_ADD_EP:
+            await start_upload(msg, context, "append")
+        elif text == BTN_PLANS:
+            await show_plans_admin(msg)
         elif text == BTN_ADD_CARD:
             context.user_data["state"] = "card_add"
             await msg.reply_text(
@@ -397,7 +502,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await open_number(update, context, str(int(parts[0])), ep)
         return
 
-    await msg.reply_text("Video raqamini yuboring (masalan: 101) yoki 📋 Ro'yxat tugmasini bosing.")
+    await msg.reply_text("Anime raqamini yuboring (masalan: 101) yoki 📋 Ro'yxat tugmasini bosing.")
 
 
 # ------------------------------------------------------------------ media
@@ -405,7 +510,8 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     user = update.effective_user
     uid = user.id
-    state = context.user_data.get("state")
+    ud = context.user_data
+    state = ud.get("state")
 
     video = msg.video
     kind = "video"
@@ -415,15 +521,18 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # --- admin rasm (poster) yuboryapti
     if is_admin(uid) and state in ("up_poster", "up_video") and msg.photo:
+        up = ud.get("upload", {})
+        if up.get("kind") == "video":
+            await msg.reply_text("Oddiy video uchun rasm kerak emas. Videoni yuboring.")
+            return
         poster_id = msg.photo[-1].file_id
-        up = context.user_data.get("upload", {})
         if up.get("created"):
             db.set_poster(up["number"], poster_id)
         else:
             up["poster"] = poster_id
         if state == "up_poster":
-            context.user_data["state"] = "up_video"
-            await msg.reply_text("✅ Rasm saqlandi.\n\n" + VIDEO_PROMPT,
+            ud["state"] = "up_video"
+            await msg.reply_text("✅ Rasm saqlandi.\n\n" + SERIAL_VIDEO_PROMPT,
                                  reply_markup=UPLOAD_MENU)
         else:
             await msg.reply_text("✅ Rasm yangilandi.")
@@ -435,17 +544,24 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # --- admin video yuklayapti
     if state == "up_video" and is_admin(uid):
+        up = ud["upload"]
         if video is None:
-            await msg.reply_text("Iltimos, video yuboring yoki ✅ Tayyor tugmasini bosing.")
+            if up["kind"] == "video":
+                await msg.reply_text("Iltimos, video yuboring.")
+            else:
+                await msg.reply_text("Iltimos, video yuboring yoki ✅ Tayyor tugmasini bosing.")
             return
-        up = context.user_data["upload"]
         if not up["created"]:
-            db.create_title(up["number"], up["name"], up["price"], up.get("poster"))
+            title_kind = "video" if up["kind"] == "video" else "serial"
+            db.create_title(up["number"], up["name"], up["paid"], title_kind, up.get("poster"))
             up["created"] = True
         ep = db.add_episode(up["number"], video.file_id, kind)
         if ep is None:
             await msg.reply_text(
                 f"❗ {db.MAX_EPISODES} qism limitiga yetildi. Yuklash yakunlandi.")
+            await finish_upload(update, context)
+            return
+        if up["kind"] == "video":
             await finish_upload(update, context)
             return
         await msg.reply_text(
@@ -454,31 +570,33 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # --- foydalanuvchi to'lov cheki yuboryapti
     if state == "pay_wait":
-        photo_id, is_photo = None, False
+        file_id, is_photo = None, False
         if msg.photo:
-            photo_id, is_photo = msg.photo[-1].file_id, True
+            file_id, is_photo = msg.photo[-1].file_id, True
         elif msg.document and (msg.document.mime_type or "").startswith(("image/", "application/pdf")):
-            photo_id = msg.document.file_id
-        if photo_id is None:
+            file_id = msg.document.file_id
+        if file_id is None:
             await msg.reply_text("Iltimos, to'lov chekini rasm (screenshot) qilib yuboring.")
             return
-        number = context.user_data.get("pay_for")
-        t = db.get_title(number) if number else None
-        if t is None:
-            context.user_data.clear()
-            await msg.reply_text("Bu video endi mavjud emas.")
+        plan = db.get_plan(ud.get("pay_plan", -1))
+        if plan is None:
+            ud.clear()
+            await msg.reply_text("Bu tarif endi mavjud emas. 💎 Obuna tugmasini bosing.")
             return
         if not ADMIN_IDS:
             await msg.reply_text("Admin sozlanmagan, to'lovni qabul qilib bo'lmaydi.")
             return
 
-        pid = db.create_payment(uid, number)
+        number = ud.get("pay_number", "0")
+        pid = db.create_payment(uid, plan["days"], plan["price"], number)
         caption = (
             f"💳 To'lov so'rovi #{pid}\n"
             f"Foydalanuvchi: {user.full_name} (@{user.username or '—'}, id {uid})\n"
-            f"Video: {number} — {t['name']}\n"
-            f"Summa: {money(t['price'])}"
+            f"Tarif: {period(plan['days'])} — {money(plan['price'])}"
         )
+        t = db.get_title(number) if number != "0" else None
+        if t is not None:
+            caption += f"\nAnime: {number} — {t['name']}"
         kb = InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Tasdiqlash", callback_data=f"pay:ok:{pid}"),
             InlineKeyboardButton("❌ Rad etish", callback_data=f"pay:no:{pid}"),
@@ -487,23 +605,23 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for admin in ADMIN_IDS:
             try:
                 if is_photo:
-                    await context.bot.send_photo(admin, photo_id, caption=caption, reply_markup=kb)
+                    await context.bot.send_photo(admin, file_id, caption=caption, reply_markup=kb)
                 else:
-                    await context.bot.send_document(admin, photo_id, caption=caption, reply_markup=kb)
+                    await context.bot.send_document(admin, file_id, caption=caption, reply_markup=kb)
                 sent += 1
             except Exception:
                 log.exception("Adminga yuborib bo'lmadi: %s", admin)
         if not sent:
             await msg.reply_text("Chekni adminga yuborib bo'lmadi, keyinroq urinib ko'ring.")
             return
-        context.user_data.clear()
+        ud.clear()
         await msg.reply_text("✅ Chek adminga yuborildi. Tasdiqlangach sizga xabar beraman.")
         return
 
     if is_admin(uid):
-        await msg.reply_text("Video yuklash uchun avval ➕ Video yuklash tugmasini bosing.")
+        await msg.reply_text("Yuklash uchun avval 🎬 Video yuklash yoki 🎞 Serial yuklash tugmasini bosing.")
     else:
-        await msg.reply_text("Video raqamini yuboring (masalan: 101).")
+        await msg.reply_text("Anime raqamini yuboring (masalan: 101).")
 
 
 # ------------------------------------------------------------------ inline tugmalar
@@ -521,10 +639,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action == "ep" and len(parts) == 3:
         t = db.get_title(parts[1])
         if t is None:
-            await q.answer("Bu video topilmadi.", show_alert=True)
+            await q.answer("Bu anime topilmadi.", show_alert=True)
             return
         if not can_watch(uid, t):
-            await q.answer("Avval to'lov qiling.", show_alert=True)
+            await q.answer("Bu anime obuna bilan ko'riladi. 💎 Obuna tugmasini bosing.",
+                           show_alert=True)
             return
         await q.answer()
         ep = int(parts[2])
@@ -538,11 +657,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 log.exception("Keyingi bo'limni ochib bo'lmadi")
         return
 
-    # --- sahifa almashtirish
+    # --- bo'lim almashtirish
     if action == "pg" and len(parts) == 3:
         t = db.get_title(parts[1])
         if t is None:
-            await q.answer("Bu video topilmadi.", show_alert=True)
+            await q.answer("Bu anime topilmadi.", show_alert=True)
             return
         await q.answer()
         try:
@@ -552,9 +671,80 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
         return
 
+    # --- obuna tarifini tanlash (hamma uchun)
+    if action == "plan" and len(parts) == 3:
+        p = db.get_plan(int(parts[1]))
+        if p is None:
+            await q.answer("Bu tarif topilmadi.", show_alert=True)
+            return
+        cards = db.list_cards()
+        if not cards:
+            await q.answer("To'lov kartasi hali qo'shilmagan. Admin bilan bog'laning.",
+                           show_alert=True)
+            return
+        context.user_data["state"] = "pay_wait"
+        context.user_data["pay_plan"] = p["id"]
+        context.user_data["pay_number"] = parts[2]
+        await q.answer()
+        card_lines = "\n".join(f"💳 {c['info']}" for c in cards)
+        await context.bot.send_message(
+            q.message.chat_id,
+            f"💎 Obuna: {period(p['days'])} — {money(p['price'])}\n\n"
+            f"Quyidagi kartaga pul tashlang:\n{card_lines}\n\n"
+            f"To'lovdan keyin chek (screenshot) rasmini shu yerga yuboring. "
+            f"Admin tasdiqlagach obuna ishga tushadi.",
+        )
+        return
+
     # --- quyidagilar faqat admin uchun
     if not is_admin(uid):
         await q.answer("Bu amal faqat admin uchun.", show_alert=True)
+        return
+
+    if action == "paid" and len(parts) == 2:
+        ud = context.user_data
+        if ud.get("state") != "up_paid":
+            await q.answer("Bu tugma eskirgan.", show_alert=True)
+            return
+        up = ud["upload"]
+        up["paid"] = parts[1] == "1"
+        await q.answer()
+        label = "💎 Obuna bilan" if up["paid"] else "🆓 Bepul"
+        try:
+            await q.edit_message_text(f"Tanlandi: {label}")
+        except Exception:
+            pass
+        if up["kind"] == "serial":
+            ud["state"] = "up_poster"
+            await context.bot.send_message(
+                q.message.chat_id,
+                "🖼 Endi serial rasmini (poster) yuboring. Tomoshabin raqamni yuborganda "
+                "shu rasm va uning tagida qismlar chiqadi.\n"
+                "Rasm kerak bo'lmasa /skip yozing.",
+            )
+        else:
+            ud["state"] = "up_video"
+            await context.bot.send_message(
+                q.message.chat_id, VIDEO_PROMPT, reply_markup=UPLOAD_MENU)
+        return
+
+    if action == "padd":
+        context.user_data.clear()
+        context.user_data["state"] = "plan_add"
+        await q.answer()
+        await context.bot.send_message(
+            q.message.chat_id,
+            "Tarifni 'kun narx' ko'rinishida yozing.\n"
+            "Masalan: 7 10000 — 7 kunlik obuna, 10 000 so'm.")
+        return
+
+    if action == "pdel" and len(parts) == 2:
+        db.delete_plan(int(parts[1]))
+        await q.answer("O'chirildi")
+        try:
+            await q.edit_message_text("❌ Tarif o'chirildi.")
+        except Exception:
+            pass
         return
 
     if action == "pay" and len(parts) == 3:
@@ -564,9 +754,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         approved = parts[1] == "ok"
         db.set_payment_status(p["id"], "approved" if approved else "rejected")
-        t = db.get_title(p["number"])
-        if approved:
-            db.grant_access(p["user_id"], p["number"])
         await q.answer("Tasdiqlandi" if approved else "Rad etildi")
         try:
             mark = "✅ Tasdiqlandi" if approved else "❌ Rad etildi"
@@ -574,17 +761,24 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             pass
         try:
-            if approved and t is not None:
-                await context.bot.send_message(p["user_id"], "✅ To'lovingiz tasdiqlandi!")
-                await deliver(context.bot, p["user_id"], t)
+            if approved:
+                exp = db.extend_subscription(p["user_id"], p["days"])
+                await context.bot.send_message(
+                    p["user_id"],
+                    f"✅ To'lovingiz tasdiqlandi!\n"
+                    f"Obunangiz {fmt_dt(exp)} gacha faol ({p['days']} kun qo'shildi).")
+                t = db.get_title(p["number"]) if p["number"] != "0" else None
+                if t is not None:
+                    await deliver(context.bot, p["user_id"], t)
             else:
                 await context.bot.send_message(
-                    p["user_id"], "❌ To'lovingiz tasdiqlanmadi. Muammo bo'lsa admin bilan bog'laning.")
+                    p["user_id"],
+                    "❌ To'lovingiz tasdiqlanmadi. Muammo bo'lsa admin bilan bog'laning.")
         except Exception:
             log.exception("Foydalanuvchiga xabar yuborib bo'lmadi")
         return
 
-    if action == "card" and parts[1] == "del" and len(parts) == 3:
+    if action == "card" and len(parts) == 3 and parts[1] == "del":
         db.delete_card(int(parts[2]))
         await q.answer("O'chirildi")
         try:
