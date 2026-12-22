@@ -140,6 +140,32 @@ def delete_episode(number: str, ep: int) -> bool:
     return True
 
 
+# ---- foydalanuvchilar va statistika ----
+def track_user(user_id: int, full_name: str, username) -> None:
+    now = int(time.time())
+    _db.users.update_one(
+        {"_id": user_id},
+        {"$set": {"last_seen": now, "name": full_name, "username": username},
+         "$setOnInsert": {"first_seen": now}},
+        upsert=True,
+    )
+
+
+def get_stats() -> dict:
+    now = int(time.time())
+    day = 86400
+    return {
+        "total": _db.users.count_documents({}),
+        "new_today": _db.users.count_documents({"first_seen": {"$gte": now - day}}),
+        "active_today": _db.users.count_documents({"last_seen": {"$gte": now - day}}),
+        "active_7": _db.users.count_documents({"last_seen": {"$gte": now - 7 * day}}),
+        "active_30": _db.users.count_documents({"last_seen": {"$gte": now - 30 * day}}),
+        "subscribers": _db.subscriptions.count_documents({"expires_at": {"$gt": now}}),
+        "titles": _db.titles.count_documents({}),
+        "episodes": _db.episodes.count_documents({}),
+    }
+
+
 # ---- kartalar ----
 def add_card(info: str) -> int:
     card_id = _next_id("cards")
