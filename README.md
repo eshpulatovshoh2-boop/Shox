@@ -17,6 +17,8 @@ yuklangan anime chiqadi. Obunali animelar pulli tarif (masalan 7 kun — 10 000 
 
 ## Tomoshabin uchun
 
+- 📋 Ro'yxat: barcha animelar raqami bilan, 30 tadan sahifalarda (◀ Oldingi / Keyingi ▶).
+- Nom yozsa, bot qidiradi (nomning bir qismi ham bo'ladi, katta-kichik harf farqsiz).
 - Raqam yuboradi (`101`): video yoki serial rasmi va tagida qismlar (25 tadan bo'limlarda; 25-qism
   tanlansa keyingi 25 talik bo'lim ochiladi). `101 5` — serialning 5-qismi.
 - Obunali anime ochilmasa tariflar chiqadi → tanlaydi → kartaga pul tashlaydi → chek yuboradi →
