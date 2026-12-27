@@ -183,21 +183,71 @@ async def deliver(bot, chat_id: int, t, ep: int | None = None) -> None:
     await bot.send_message(chat_id, text, reply_markup=kb)
 
 
-async def show_list(message) -> None:
+LIST_PER_PAGE = 30  # ro'yxatning bir sahifasida nechta raqam
+
+
+def title_line(t) -> str:
+    name = t["name"] if len(t["name"]) <= 40 else t["name"][:39] + "…"
+    kind = f"🎞 {t['count']} qism" if t["kind"] == "serial" else "🎬 video"
+    access = "💎" if t["paid"] else "🆓"
+    return f"{t['number']} — {name} — {kind} {access}"
+
+
+def list_page(page: int):
+    """Ro'yxatning kerakli sahifasini (matn, tugmalar) ko'rinishida qaytaradi."""
     titles = db.list_titles()
     if not titles:
+        return None
+    pages = (len(titles) + LIST_PER_PAGE - 1) // LIST_PER_PAGE
+    page = max(0, min(page, pages - 1))
+    chunk = titles[page * LIST_PER_PAGE:(page + 1) * LIST_PER_PAGE]
+    text = (
+        f"📋 Barcha animelar: {len(titles)} ta — {page + 1}/{pages}-sahifa\n"
+        f"💎 obuna bilan · 🆓 bepul\n\n"
+        + "\n".join(title_line(t) for t in chunk)
+        + "\n\nKo'rish uchun raqamini yuboring (masalan: 101).\n"
+          "Serialning aniq qismi uchun: 101 5\n"
+          "Nom bo'yicha qidirish uchun anime nomini yozing."
+    )
+    markup = None
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀ Oldingi", callback_data=f"lp:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton("Keyingi ▶", callback_data=f"lp:{page + 1}"))
+        markup = InlineKeyboardMarkup([nav])
+    return text, markup
+
+
+async def show_list(message) -> None:
+    result = list_page(0)
+    if result is None:
         await message.reply_text("Hozircha video yo'q.")
         return
-    lines = []
-    for t in titles:
-        kind = f"🎞 {t['count']} qism" if t["kind"] == "serial" else "🎬 video"
-        access = "💎 Obuna" if t["paid"] else "🆓 Bepul"
-        lines.append(f"{t['number']} — {t['name']} — {kind} — {access}")
-    text = ("📋 Ro'yxat:\n\n" + "\n".join(lines)
-            + "\n\nKo'rish uchun raqamini yuboring (masalan: 101).\n"
-              "Serialning aniq qismi uchun: 101 5")
-    for i in range(0, len(text), 4000):
-        await message.reply_text(text[i:i + 4000])
+    text, markup = result
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def search_titles(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
+    """Anime nomi bo'yicha qidiradi (katta-kichik harf farqsiz, nomning bir qismi ham bo'ladi)."""
+    needle = query.casefold()
+    found = [t for t in db.list_titles() if needle in t["name"].casefold()]
+    if not found:
+        await update.message.reply_text(
+            "Hech narsa topilmadi 😕\nBoshqacha yozib ko'ring yoki 📋 Ro'yxat tugmasini bosing.")
+        return
+    if len(found) == 1:
+        await open_number(update, context, found[0]["number"], None)
+        return
+    shown = found[:15]
+    rows = [[InlineKeyboardButton(f"{t['number']} — {t['name'][:50]}",
+                                  callback_data=f"open:{t['number']}")] for t in shown]
+    text = f"🔎 Natijalar: {len(found)} ta"
+    if len(found) > len(shown):
+        text += f" (birinchi {len(shown)} tasi ko'rsatildi, aniqroq yozing)"
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def ask_subscription(message, t) -> None:
@@ -252,8 +302,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
     uid = update.effective_user.id
     text = ("🎬 Anime botiga xush kelibsiz!\n\n"
-            "Anime raqamini yuboring (masalan: 101) — video yoki serial chiqadi.\n"
-            "📋 Ro'yxat tugmasi barcha animelarni ko'rsatadi.\n"
+            "Anime raqamini yuboring (masalan: 101) yoki nomini yozing — video yoki serial chiqadi.\n"
+            "📋 Ro'yxat tugmasi barcha animelarni raqami bilan ko'rsatadi.\n"
             "💎 Obuna tugmasi orqali obunali animelarni ochishingiz mumkin.")
     if is_admin(uid):
         text += "\n\n🔧 Siz adminsiz: yuklash, tariflar, kartalar va o'chirish tugmalari ochiq."
@@ -530,17 +580,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # oddiy foydalanuvchi: raqam (va ixtiyoriy qism) yuboradi
     parts = text.split()
-    if parts and parts[0].isdigit() and len(parts[0]) <= 9 and len(parts) <= 2:
-        ep = None
-        if len(parts) == 2:
-            if not parts[1].isdigit():
-                await msg.reply_text("Masalan: 101 yoki 101 5 (serialning 5-qismi).")
-                return
-            ep = int(parts[1])
+    if (parts and parts[0].isdigit() and len(parts[0]) <= 9 and len(parts) <= 2
+            and (len(parts) == 1 or parts[1].isdigit())):
+        ep = int(parts[1]) if len(parts) == 2 else None
         await open_number(update, context, str(int(parts[0])), ep)
         return
 
-    await msg.reply_text("Anime raqamini yuboring (masalan: 101) yoki 📋 Ro'yxat tugmasini bosing.")
+    # raqam emas — anime nomi bo'yicha qidiramiz
+    if len(text) >= 2:
+        await search_titles(update, context, text)
+    else:
+        await msg.reply_text(
+            "Anime raqamini yoki nomini yozing, yoki 📋 Ro'yxat tugmasini bosing.")
 
 
 # ------------------------------------------------------------------ media
@@ -707,6 +758,30 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 reply_markup=episodes_keyboard(t["number"], t["count"], int(parts[2])))
         except Exception:
             pass
+        return
+
+    # --- ro'yxat sahifasini almashtirish
+    if action == "lp" and len(parts) == 2:
+        result = list_page(int(parts[1]))
+        await q.answer()
+        if result is not None:
+            try:
+                await q.edit_message_text(result[0], reply_markup=result[1])
+            except Exception:
+                pass
+        return
+
+    # --- qidiruv natijasidagi animeni ochish
+    if action == "open" and len(parts) == 2:
+        t = db.get_title(parts[1])
+        if t is None:
+            await q.answer("Bu anime topilmadi.", show_alert=True)
+            return
+        await q.answer()
+        if not can_watch(uid, t):
+            await ask_subscription(q.message, t)
+            return
+        await deliver(context.bot, q.message.chat_id, t)
         return
 
     # --- obuna tarifini tanlash (hamma uchun)
