@@ -140,6 +140,16 @@ def delete_episode(number: str, ep: int) -> bool:
     return True
 
 
+# ---- sozlamalar ----
+def get_setting(key: str, default=None):
+    d = _db.settings.find_one({"_id": key})
+    return d["value"] if d else default
+
+
+def set_setting(key: str, value) -> None:
+    _db.settings.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+
+
 # ---- foydalanuvchilar va statistika ----
 def track_user(user_id: int, full_name: str, username) -> None:
     now = int(time.time())
