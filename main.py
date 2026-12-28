@@ -1,3 +1,4 @@
+import html
 import logging
 import math
 import os
@@ -11,6 +12,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -48,9 +50,10 @@ BTN_ADD_CARD = "💳 Karta qo'shish"
 BTN_CARDS = "🗂 Kartalar"
 BTN_DELETE = "🗑 O'chirish"
 BTN_STATS = "📊 Statistika"
+BTN_NOTIFY = "🔔 Xabarnoma"
 BTN_DONE = "✅ Tayyor"
 ADMIN_BUTTONS = {BTN_VIDEO, BTN_SERIAL, BTN_ADD_EP, BTN_PLANS,
-                 BTN_ADD_CARD, BTN_CARDS, BTN_DELETE, BTN_STATS}
+                 BTN_ADD_CARD, BTN_CARDS, BTN_DELETE, BTN_STATS, BTN_NOTIFY}
 ADMIN_STATES = {"up_number", "up_name", "up_paid", "up_poster", "up_video",
                 "plan_add", "card_add", "del_number", "del_part"}
 
@@ -81,7 +84,7 @@ def menu(uid: int) -> ReplyKeyboardMarkup:
             [BTN_ADD_EP, BTN_LIST],
             [BTN_PLANS, BTN_CARDS],
             [BTN_ADD_CARD, BTN_DELETE],
-            [BTN_STATS],
+            [BTN_STATS, BTN_NOTIFY],
         ]
     else:
         rows = [[BTN_LIST, BTN_SUB]]
@@ -96,6 +99,51 @@ SERIAL_VIDEO_PROMPT = (
     "Tugagach ✅ Tayyor tugmasini bosing."
 )
 VIDEO_PROMPT = "Endi videoni yuboring."
+
+
+NOTIFY_COOLDOWN = 30 * 60  # bir odam bir animeda adminni 30 daqiqada bir martadan ko'p bezovta qilmaydi
+_notified: dict = {}
+
+
+def user_mention(user) -> str:
+    """Bosiladigan ism (profilga olib boradi), @username va ID."""
+    name = html.escape(user.full_name or "Noma'lum")
+    text = f'<a href="tg://user?id={user.id}">{name}</a>'
+    if user.username:
+        text += f" (@{html.escape(user.username)})"
+    return text + f", id <code>{user.id}</code>"
+
+
+async def notify_admins(context, text: str, key=None) -> None:
+    if not ADMIN_IDS or not db.get_setting("notify", True):
+        return
+    now = time.time()
+    if key is not None:
+        if now - _notified.get(key, 0) < NOTIFY_COOLDOWN:
+            return
+        if len(_notified) > 5000:
+            _notified.clear()
+        _notified[key] = now
+    for admin in ADMIN_IDS:
+        try:
+            await context.bot.send_message(admin, text, parse_mode=ParseMode.HTML)
+        except Exception:
+            log.exception("Adminga xabar yuborib bo'lmadi: %s", admin)
+
+
+async def notify_view(context, user, t, allowed: bool) -> None:
+    """Tomoshabin anime ochmoqchi bo'lganda adminga xabar yuboradi."""
+    if is_admin(user.id):
+        return
+    kind = f"serial, {t['count']} qism" if t["kind"] == "serial" else "video"
+    status = "✅ ochildi" if allowed else "💎 obuna kerak — tariflar ko'rsatildi"
+    await notify_admins(
+        context,
+        f"👤 {user_mention(user)} botdan foydalanmoqda\n"
+        f"🎬 Ko'rmoqchi: {t['number']} — {html.escape(t['name'])} ({kind})\n"
+        f"{status}\n🕐 {fmt_dt(int(time.time()))}",
+        key=(user.id, t["number"]),
+    )
 
 
 def can_watch(uid: int, t) -> bool:
@@ -291,10 +339,12 @@ async def open_number(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if t is None:
         await update.message.reply_text("Bu raqamda video yo'q. 📋 Ro'yxat tugmasini bosing.")
         return
-    if not can_watch(uid, t):
+    allowed = can_watch(uid, t)
+    if allowed:
+        await deliver(context.bot, update.effective_chat.id, t, ep)
+    else:
         await ask_subscription(update.message, t)
-        return
-    await deliver(context.bot, update.effective_chat.id, t, ep)
+    await notify_view(context, update.effective_user, t, allowed)
 
 
 # ------------------------------------------------------------------ buyruqlar
@@ -308,6 +358,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_admin(uid):
         text += "\n\n🔧 Siz adminsiz: yuklash, tariflar, kartalar va o'chirish tugmalari ochiq."
     await update.message.reply_text(text, reply_markup=menu(uid))
+    if not is_admin(uid):
+        await notify_admins(
+            context, f"👋 {user_mention(update.effective_user)} botga kirdi.\n"
+                     f"🕐 {fmt_dt(int(time.time()))}", key=(uid, "start"))
 
 
 async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -472,6 +526,16 @@ async def admin_state_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                  reply_markup=menu(uid))
 
 
+def notify_text(on: bool):
+    state = "🔔 yoqilgan" if on else "🔕 o'chirilgan"
+    text = (f"Xabarnoma: {state}\n\n"
+            "Yoqilgan bo'lsa, tomoshabin botga kirganda yoki anime ochmoqchi bo'lganda "
+            "sizga uning ismi bilan xabar keladi (bir odam uchun bir animeda 30 daqiqada bir marta).")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🔕 O'chirish" if on else "🔔 Yoqish", callback_data=f"ntf:{0 if on else 1}")]])
+    return text, kb
+
+
 async def show_stats(msg) -> None:
     s = db.get_stats()
     await msg.reply_text(
@@ -569,6 +633,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 )
         elif text == BTN_STATS:
             await show_stats(msg)
+        elif text == BTN_NOTIFY:
+            body, kb = notify_text(bool(db.get_setting("notify", True)))
+            await msg.reply_text(body, reply_markup=kb)
         elif text == BTN_DELETE:
             context.user_data["state"] = "del_number"
             await msg.reply_text("O'chirmoqchi bo'lgan raqamni yuboring:")
@@ -778,10 +845,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await q.answer("Bu anime topilmadi.", show_alert=True)
             return
         await q.answer()
-        if not can_watch(uid, t):
+        allowed = can_watch(uid, t)
+        if allowed:
+            await deliver(context.bot, q.message.chat_id, t)
+        else:
             await ask_subscription(q.message, t)
-            return
-        await deliver(context.bot, q.message.chat_id, t)
+        await notify_view(context, q.from_user, t, allowed)
         return
 
     # --- obuna tarifini tanlash (hamma uchun)
@@ -839,6 +908,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ud["state"] = "up_video"
             await context.bot.send_message(
                 q.message.chat_id, VIDEO_PROMPT, reply_markup=UPLOAD_MENU)
+        return
+
+    if action == "ntf" and len(parts) == 2:
+        db.set_setting("notify", parts[1] == "1")
+        await q.answer("Saqlandi")
+        body, kb = notify_text(parts[1] == "1")
+        try:
+            await q.edit_message_text(body, reply_markup=kb)
+        except Exception:
+            pass
         return
 
     if action == "padd":
