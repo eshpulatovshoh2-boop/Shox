@@ -14,6 +14,8 @@ yuklangan anime chiqadi. Obunali animelar pulli tarif (masalan 7 kun — 10 000 
 | 💰 Tariflar | Obuna tariflarini qo'shish/o'chirish (masalan `7 10000`) |
 | 💳 Karta qo'shish / 🗂 Kartalar | To'lov kartalari |
 | 🗑 O'chirish | Butun raqamni yoki serialdan bitta qismni |
+| 📊 Statistika | Foydalanuvchilar, faol obunachilar, videolar soni |
+| 🔔 Xabarnoma | Tomoshabin botga kirganda yoki anime ochmoqchi bo'lganda adminga ism bilan xabar (yoqish/o'chirish) |
 
 ## Tomoshabin uchun
 
